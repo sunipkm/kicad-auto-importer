@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::bom_report::{self, ReportRow};
-use crate::parts_lookup::{self, PartsCredentials};
+use crate::parts_lookup::{self, PartsCredentials, PartsLookupError};
 use kicad_parse::kicad_process;
 use kicad_parse::schematic::SchematicFile;
 use kicad_parse::sexp::SexpNode;
@@ -205,8 +205,10 @@ pub fn run_lookup_batch(
                 .map_or(row.lib_id.as_str(), |(_, name)| name);
             let mpn = resolve_mpn(&node, symbol_name);
             on_event(LookupEvent::Log(format!(
-                "Looking up '{}' ({}, as '{mpn}')\u{2026}",
-                row.reference, row.lib_id
+                "Looking up '{}' ({}, as '{}')\u{2026}",
+                row.reference,
+                row.lib_id,
+                mpn.as_deref().unwrap_or("no part number")
             )));
 
             // Populate BOM annotates one reference at a time and has no
@@ -217,7 +219,7 @@ pub fn run_lookup_batch(
             match parts_lookup::lookup_best_match(
                 &mut cache,
                 &credentials,
-                &mpn,
+                mpn.as_deref(),
                 1,
                 force,
                 now,
@@ -268,13 +270,9 @@ pub fn run_lookup_batch(
                     ok_count += 1;
                 }
                 Err(exc) => {
-                    // A failed lookup (e.g. no match found) still counts
-                    // as "checked" — without this, a genuinely-not-found
-                    // part would get re-queried on every single run
-                    // forever, which is exactly the hammering the 24h
-                    // gate exists to prevent.
-                    set_symbol_property(&mut node, LAST_CHECKED_PROPERTY, &now.to_rfc3339());
-                    sch.patch_symbol(&row.uuid, &node);
+                    if record_failed_lookup(&mut node, &exc, now) {
+                        sch.patch_symbol(&row.uuid, &node);
+                    }
                     on_event(LookupEvent::Log(format!(
                         "\u{2718} '{}': {exc}",
                         row.reference
@@ -320,6 +318,36 @@ pub fn run_lookup_batch(
         on_event(LookupEvent::Log(msg));
     });
     on_event(LookupEvent::Done);
+}
+
+/// Updates `node`'s `Last Checked` after a failed lookup; returns
+/// whether it changed anything.
+///
+/// A vendor failure (including "found nothing") counts as "checked", or
+/// the part would be re-queried on every run — the hammering the 24h
+/// gate exists to prevent. A missing part number or no exact match is
+/// instead for the user to fix, so it must not be gated: that would also
+/// let "Generate BOM" reuse an older, wrong match still on the symbol.
+/// Retrying those is cheap, since the vendors' answer is in `PartsCache`.
+pub fn record_failed_lookup(
+    node: &mut SexpNode,
+    error: &PartsLookupError,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    match error {
+        PartsLookupError::NoPartNumber | PartsLookupError::NoExactMatch { .. } => {
+            let had_one =
+                get_symbol_property(node, LAST_CHECKED_PROPERTY).is_some_and(|s| !s.is_empty());
+            if had_one {
+                set_symbol_property(node, LAST_CHECKED_PROPERTY, "");
+            }
+            had_one
+        }
+        PartsLookupError::MissingCredentials | PartsLookupError::AllVendorsFailed(_) => {
+            set_symbol_property(node, LAST_CHECKED_PROPERTY, &now.to_rfc3339());
+            true
+        }
+    }
 }
 
 /// How long ago `node`'s `Last Checked` property says it was last
@@ -405,6 +433,29 @@ mod tests {
         let mut node = SexpNode::parse(r#"(symbol (property "Reference" "R1"))"#).unwrap();
         set_symbol_property(&mut node, LAST_CHECKED_PROPERTY, rfc3339);
         node
+    }
+
+    #[test]
+    fn a_match_failure_is_not_gated_but_a_vendor_failure_is() {
+        let now = chrono::Utc::now();
+        let mut node = SexpNode::parse(r#"(symbol "R")"#).unwrap();
+        assert!(!record_failed_lookup(
+            &mut node,
+            &PartsLookupError::NoPartNumber,
+            now
+        ));
+        assert!(last_checked_age(&node, now).is_none());
+
+        let vendor_failure = PartsLookupError::AllVendorsFailed("429".to_string());
+        assert!(record_failed_lookup(&mut node, &vendor_failure, now));
+        assert!(last_checked_age(&node, now).is_some());
+
+        let no_match = PartsLookupError::NoExactMatch {
+            query: "A1".to_string(),
+            closest: "B2".to_string(),
+        };
+        assert!(record_failed_lookup(&mut node, &no_match, now));
+        assert!(last_checked_age(&node, now).is_none());
     }
 
     #[test]

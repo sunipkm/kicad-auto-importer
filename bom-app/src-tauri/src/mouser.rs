@@ -310,13 +310,10 @@ fn parse_search_response_multi(text: &str, mpn: &str) -> Result<Vec<MouserPart>,
         return Err(MouserError::NotFound(mpn.to_string()));
     }
 
-    Ok(parts
-        .into_iter()
-        .map(|part| raw_part_to_mouser_part(part, mpn))
-        .collect())
+    Ok(parts.into_iter().map(raw_part_to_mouser_part).collect())
 }
 
-fn raw_part_to_mouser_part(part: RawPart, mpn: &str) -> MouserPart {
+fn raw_part_to_mouser_part(part: RawPart) -> MouserPart {
     let breaks: Vec<(f64, f64)> = part
         .price_breaks
         .iter()
@@ -335,11 +332,9 @@ fn raw_part_to_mouser_part(part: RawPart, mpn: &str) -> MouserPart {
 
     MouserPart {
         manufacturer: part.manufacturer,
-        mpn: if part.manufacturer_part_number.is_empty() {
-            mpn.to_string()
-        } else {
-            part.manufacturer_part_number
-        },
+        // Left empty if the vendor didn't report one: substituting the
+        // queried MPN would make an unrelated hit look like an exact match.
+        mpn: part.manufacturer_part_number,
         description: part.description.unwrap_or_default().trim().to_string(),
         url: part.product_detail_url,
         sku: part.mouser_part_number,

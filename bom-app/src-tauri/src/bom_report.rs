@@ -1436,7 +1436,7 @@ mod tests {
         bom_pricing::PartGroup {
             group_key: display_name.to_string(),
             references: references.iter().map(|r| r.to_string()).collect(),
-            search_mpn: display_name.to_string(),
+            search_mpn: Some(display_name.to_string()),
             display_name: display_name.to_string(),
             is_passive: false,
             per_board_qty: references.len() as u32,

@@ -345,11 +345,11 @@ fn parse_search_response_multi(text: &str, mpn: &str) -> Result<Vec<DigikeyPart>
     Ok(parsed
         .products
         .into_iter()
-        .map(|product| raw_product_to_digikey_part(product, mpn))
+        .map(raw_product_to_digikey_part)
         .collect())
 }
 
-fn raw_product_to_digikey_part(product: RawProduct, mpn: &str) -> DigikeyPart {
+fn raw_product_to_digikey_part(product: RawProduct) -> DigikeyPart {
     // Pick the variation with the lowest minimum order quantity.
     // Multiple variations (e.g., Cut Tape vs Tape & Reel) may be available;
     // prefer one that can be ordered in small quantities over bulk-only options.
@@ -389,11 +389,9 @@ fn raw_product_to_digikey_part(product: RawProduct, mpn: &str) -> DigikeyPart {
 
     DigikeyPart {
         manufacturer: product.manufacturer.map(|m| m.name).unwrap_or_default(),
-        mpn: if product.manufacturer_product_number.is_empty() {
-            mpn.to_string()
-        } else {
-            product.manufacturer_product_number
-        },
+        // Left empty if the vendor didn't report one: substituting the
+        // queried MPN would make an unrelated hit look like an exact match.
+        mpn: product.manufacturer_product_number,
         description,
         url: product.product_url,
         sku,

@@ -53,12 +53,12 @@ pub struct PlacedSymbol {
     /// `L_` footprint name prefix) for `bom_pricing`'s extra-margin rule.
     pub footprint: String,
     /// `symbol_importer::resolve_mpn` applied to this instance right now —
-    /// an explicit MPN-like property if one is already set (by hand, or
-    /// by a prior "Populate BOM" run), otherwise `symbol_name()` itself.
+    /// the part number to search vendors for, or `None` if nothing on the
+    /// instance identifies a specific part (e.g. a bare `Device:R`).
     /// Computed once here since the instance's own sexp node is already
     /// in hand during the same schematic walk that reads `value`/
     /// `footprint`, rather than re-opening/re-parsing it later.
-    pub resolved_mpn: String,
+    pub resolved_mpn: Option<String>,
     /// The `.kicad_sch` file this instance actually lives in (root or a
     /// sub-sheet) — write-back reopens exactly this file.
     pub sch_path: PathBuf,
@@ -78,9 +78,7 @@ impl PlacedSymbol {
             .map_or(self.lib_id.as_str(), |(lib, _)| lib)
     }
 
-    /// The `lib_id`'s bare symbol name (after the `:`) — what
-    /// `symbol_importer::resolve_mpn` falls back to searching for when the
-    /// instance carries no MPN-like property of its own.
+    /// The `lib_id`'s bare symbol name (after the `:`).
     pub fn symbol_name(&self) -> &str {
         self.lib_id
             .split_once(':')
@@ -540,15 +538,13 @@ mod tests {
     }
 
     #[test]
-    fn reads_value_and_footprint_and_falls_back_to_symbol_name_for_mpn() {
+    fn reads_value_and_footprint_and_resolves_no_mpn_for_a_generic_part() {
         let dir = tempdir().unwrap();
         write_flat_project(dir.path());
         let rows = load_schematic_symbols(dir.path(), |_| {});
         assert_eq!(rows[0].value, "10k");
         assert_eq!(rows[0].footprint, "");
-        // No MPN-like property set on this instance, so it falls back
-        // to the bare symbol name — same rule as `symbol_importer::resolve_mpn`.
-        assert_eq!(rows[0].resolved_mpn, "R");
+        assert_eq!(rows[0].resolved_mpn, None);
     }
 
     #[test]
@@ -574,7 +570,7 @@ mod tests {
         .unwrap();
 
         let rows = load_schematic_symbols(dir.path(), |_| {});
-        assert_eq!(rows[0].resolved_mpn, "RC0603FR-0710KL");
+        assert_eq!(rows[0].resolved_mpn.as_deref(), Some("RC0603FR-0710KL"));
         assert_eq!(rows[0].footprint, "Resistor_SMD:R_0603_1608Metric");
     }
 

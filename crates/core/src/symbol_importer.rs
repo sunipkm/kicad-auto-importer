@@ -441,30 +441,70 @@ const MPN_PROPERTY_CANDIDATES: &[&str] = &[
     "Part Number",
 ];
 
-/// What to search Mouser/DigiKey for: an existing MPN-like property on
-/// `sym_node` if it has one (vendor-exported symbols, e.g. from
-/// UltraLibrarian, sometimes already carry one under a different name
-/// than this app writes to `Mfr #`), otherwise `symbol_name` itself —
-/// vendor-exported symbols are typically already named after the MPN.
-pub fn resolve_mpn(sym_node: &SexpNode, symbol_name: &str) -> String {
-    for prop in sym_node.find_all("property") {
-        let Some(Child::Atom(key)) = prop.children.first() else {
-            continue;
-        };
-        let is_mpn_candidate = MPN_PROPERTY_CANDIDATES
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(key.text()));
-        if !is_mpn_candidate {
-            continue;
-        }
-        if let Some(Child::Atom(value)) = prop.children.get(1) {
-            let value = value.text().trim();
-            if !value.is_empty() {
-                return value.to_string();
-            }
-        }
+/// What to search the vendors for, or `None` if `sym_node` carries
+/// nothing that identifies a specific part. In order:
+///
+/// 1. The first non-empty [`MPN_PROPERTY_CANDIDATES`] property, in that
+///    list's order (not the order they appear in the file), so a part
+///    number set by hand beats a `Mfr #` left over from a past lookup.
+/// 2. `Value`, if it reads like a part number (`TLV75533PDBVR`, not
+///    `10k` or `GREEN`).
+/// 3. `symbol_name`, under the same test — vendor-exported symbols are
+///    typically named after the MPN.
+///
+/// Never falls back to a generic name such as `R` or `C_Small`: vendors
+/// answer those with arbitrary unrelated parts.
+pub fn resolve_mpn(sym_node: &SexpNode, symbol_name: &str) -> Option<String> {
+    let non_empty = |key: &str| {
+        sym_node.find_all("property").into_iter().find_map(|prop| {
+            let (Some(Child::Atom(k)), Some(Child::Atom(v))) =
+                (prop.children.first(), prop.children.get(1))
+            else {
+                return None;
+            };
+            let value = v.text().trim();
+            (k.text().eq_ignore_ascii_case(key) && !value.is_empty()).then(|| value.to_string())
+        })
+    };
+
+    MPN_PROPERTY_CANDIDATES
+        .iter()
+        .find_map(|key| non_empty(key))
+        .or_else(|| non_empty("Value").filter(|v| looks_like_mpn(v)))
+        .or_else(|| looks_like_mpn(symbol_name).then(|| symbol_name.to_string()))
+}
+
+/// Whether free text could plausibly be a manufacturer part number:
+/// at least four characters, has a digit, has no spaces or underscores
+/// (KiCad's own generic names, e.g. `Conn_01x04`), and isn't a
+/// component value. Deliberately loose — a false positive only costs a
+/// search that then finds no exact match.
+fn looks_like_mpn(text: &str) -> bool {
+    let text = text.trim();
+    text.chars().count() >= 4
+        && text.chars().any(|c| c.is_ascii_digit())
+        && !text.contains(|c: char| c.is_whitespace() || c == '_')
+        && !is_component_value(text)
+}
+
+/// `10k`, `4k7`, `0.1uF`, `2.2uH`, `3.3V`, `16MHz`, `1000`, …
+fn is_component_value(text: &str) -> bool {
+    const UNITS: &[&str] = &["", "F", "H", "V", "A", "W", "R", "HZ", "OHM", "OHMS"];
+    let upper = text.to_uppercase().replace(['Ω', 'Ω'], "R");
+    let rest = upper.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',');
+    if rest.len() == upper.len() {
+        return false; // doesn't start with a number
     }
-    symbol_name.to_string()
+    // The `7` of `4k7` / `3V3`. Capped at two digits so `2N7002` isn't
+    // read as "2.7002 nano".
+    let unit = rest.trim_end_matches(|c: char| c.is_ascii_digit());
+    if rest.len() - unit.len() > 2 {
+        return false;
+    }
+    let without_prefix = unit
+        .strip_prefix(['P', 'N', 'U', 'µ', 'Μ', 'M', 'K', 'G'])
+        .unwrap_or(unit);
+    UNITS.contains(&unit) || UNITS.contains(&without_prefix)
 }
 
 fn walk<'a>(node: &'a SexpNode, f: &mut impl FnMut(&'a SexpNode)) {
@@ -618,33 +658,67 @@ mod tests {
 
     // ── MPN resolution ───────────────────────────────────────────────
 
+    fn resolve(props: &[(&str, &str)], symbol_name: &str) -> Option<String> {
+        let body: String = props
+            .iter()
+            .map(|(k, v)| format!(r#"(property "{k}" "{v}")"#))
+            .collect();
+        resolve_mpn(
+            &SexpNode::parse(&format!(r#"(symbol "X" {body})"#)).unwrap(),
+            symbol_name,
+        )
+    }
+
     #[test]
-    fn resolve_mpn_falls_back_to_symbol_name_when_no_candidate_property() {
-        let node = SexpNode::parse(r#"(symbol "LM358" (property "Reference" "U"))"#).unwrap();
-        assert_eq!(resolve_mpn(&node, "LM358"), "LM358");
+    fn resolve_mpn_falls_back_to_an_mpn_like_symbol_name() {
+        assert_eq!(resolve(&[], "LM358").as_deref(), Some("LM358"));
+        assert_eq!(resolve(&[("MPN", "")], "LM358").as_deref(), Some("LM358"));
     }
 
     #[test]
     fn resolve_mpn_prefers_an_existing_mpn_property() {
-        let node = SexpNode::parse(
-            r#"(symbol "U1" (property "Reference" "U") (property "MPN" "LM358DR"))"#,
-        )
-        .unwrap();
-        assert_eq!(resolve_mpn(&node, "U1"), "LM358DR");
+        let props = [("manufacturer part number", "LM358DR"), ("Value", "LM358P")];
+        assert_eq!(resolve(&props, "LM358").as_deref(), Some("LM358DR"));
     }
 
     #[test]
-    fn resolve_mpn_candidate_matching_is_case_insensitive() {
-        let node =
-            SexpNode::parse(r#"(symbol "U1" (property "manufacturer part number" "LM358DR"))"#)
-                .unwrap();
-        assert_eq!(resolve_mpn(&node, "U1"), "LM358DR");
+    fn resolve_mpn_uses_candidate_priority_not_file_order() {
+        let props = [
+            ("Mfr #", "61729-1010BLF"),
+            ("Manufacturer Part Number", "10132798-062100LF"),
+        ];
+        assert_eq!(resolve(&props, "X").as_deref(), Some("10132798-062100LF"));
     }
 
     #[test]
-    fn resolve_mpn_ignores_a_blank_candidate_property() {
-        let node = SexpNode::parse(r#"(symbol "LM358" (property "MPN" ""))"#).unwrap();
-        assert_eq!(resolve_mpn(&node, "LM358"), "LM358");
+    fn resolve_mpn_uses_value_when_it_is_a_part_number() {
+        for mpn in ["MTSSD03-67MSW337", "74LVC1G17GW,125", "2N7002", "1N4148"] {
+            assert_eq!(
+                resolve(&[("Value", mpn)], "Bus_M.2_Socket_M").as_deref(),
+                Some(mpn)
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_mpn_never_searches_generic_names_or_component_values() {
+        for (value, symbol) in [
+            ("10k", "R"),
+            ("4k7", "R_Small_US"),
+            ("4.7kΩ", "R"),
+            ("1000", "R"),
+            ("100nF", "C"),
+            ("0.1u", "C_Small"),
+            ("4.7µF", "C"),
+            ("2.2uH", "L"),
+            ("3.3V", "D_Zener"),
+            ("16MHz", "Crystal"),
+            ("GREEN", "LED"),
+            ("5VRAW_SIG", "SolderJumper_2_Open"),
+            ("M.2 Solder Nut", "SolderNut"),
+        ] {
+            assert_eq!(resolve(&[("Value", value)], symbol), None, "{value}");
+        }
     }
 
     #[test]

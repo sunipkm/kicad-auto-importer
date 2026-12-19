@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use crate::bom_pricing::{self, ChosenOffer, PartGroup, PricedRow};
 use crate::bom_report;
 use crate::parts_lookup::{self, PartsCredentials};
-use crate::populate_bom::{last_checked_age, LAST_CHECKED_PROPERTY, RECHECK_THRESHOLD};
+use crate::populate_bom::{
+    last_checked_age, record_failed_lookup, LAST_CHECKED_PROPERTY, RECHECK_THRESHOLD,
+};
 use kicad_parse::kicad_process;
 use kicad_parse::schematic::SchematicFile;
 use kicad_parse::symbol_importer::set_symbol_property;
@@ -131,42 +133,41 @@ pub fn run_bom_batch(
             })
         };
 
-        let (lookup_result, from_cache): (Result<parts_lookup::PartInfo, String>, bool) =
-            match cached_info {
-                Some(info) => {
-                    on_event(BomEvent::Log(format!(
-                        "\u{23f8} '{}': reusing a lookup checked within the last 24h.",
-                        group.display_name
-                    )));
-                    (Ok(info), true)
-                }
-                None => {
-                    on_event(BomEvent::Log(format!(
-                        "Looking up '{}' ({} ref(s), need {needed_qty})\u{2026}",
-                        group.display_name,
-                        group.references.len()
-                    )));
-                    (
-                        parts_lookup::lookup_best_match(
-                            &mut cache,
-                            &credentials,
-                            &group.search_mpn,
-                            needed_qty,
-                            force_recheck,
-                            now,
-                            RECHECK_THRESHOLD,
-                        )
-                        .map_err(|e| e.to_string()),
-                        false,
-                    )
-                }
-            };
+        let (lookup_result, from_cache): (
+            Result<parts_lookup::PartInfo, parts_lookup::PartsLookupError>,
+            bool,
+        ) = match cached_info {
+            Some(info) => {
+                on_event(BomEvent::Log(format!(
+                    "\u{23f8} '{}': reusing a lookup checked within the last 24h.",
+                    group.display_name
+                )));
+                (Ok(info), true)
+            }
+            None => {
+                on_event(BomEvent::Log(format!(
+                    "Looking up '{}' ({} ref(s), need {needed_qty})\u{2026}",
+                    group.display_name,
+                    group.references.len()
+                )));
+                (
+                    parts_lookup::lookup_best_match(
+                        &mut cache,
+                        &credentials,
+                        group.search_mpn.as_deref(),
+                        needed_qty,
+                        force_recheck,
+                        now,
+                        RECHECK_THRESHOLD,
+                    ),
+                    false,
+                )
+            }
+        };
 
         // A fresh (non-cached) lookup gets written back onto every
-        // instance in the group — success or failure, same reasoning as
-        // Populate BOM's own `run_lookup_batch`: a failed lookup still
-        // counts as "checked," so a genuinely-not-found part isn't
-        // re-queried every single run. This only patches the in-memory
+        // instance in the group — success or failure (see
+        // `populate_bom::record_failed_lookup`). This only patches the in-memory
         // node; whether it actually reaches disk is decided per-file,
         // fresh, right before the save below.
         if !from_cache {
@@ -177,11 +178,17 @@ pub fn run_bom_batch(
                 let Some(mut node) = sch.get_symbol_node(uuid) else {
                     continue;
                 };
-                if let Ok(info) = &lookup_result {
-                    parts_lookup::apply_part_info(&mut node, info);
+                let changed = match &lookup_result {
+                    Ok(info) => {
+                        parts_lookup::apply_part_info(&mut node, info);
+                        set_symbol_property(&mut node, LAST_CHECKED_PROPERTY, &now.to_rfc3339());
+                        true
+                    }
+                    Err(exc) => record_failed_lookup(&mut node, exc, now),
+                };
+                if changed {
+                    sch.patch_symbol(uuid, &node);
                 }
-                set_symbol_property(&mut node, LAST_CHECKED_PROPERTY, &now.to_rfc3339());
-                sch.patch_symbol(uuid, &node);
             }
         }
 
@@ -227,7 +234,7 @@ pub fn run_bom_batch(
                     "\u{2718} '{}': {exc}",
                     group.display_name
                 )));
-                Err(exc)
+                Err(exc.to_string())
             }
         };
 

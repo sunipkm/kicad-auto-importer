@@ -71,22 +71,26 @@ full batch run.
 
 ### Lookup field selection
 
-For each symbol instance, the vendor search uses the first non-empty
-property it finds whose name matches one of the following
-case-insensitively: `MPN`, `Manufacturer Part Number`, `Mfr#`, `Mfr #`,
-or `Part Number`. If none is present, it falls back to the bare library
-symbol name (the part after `:` in the library ID); for example,
-`Amplifier_Operational:LM358` is searched as `LM358`.
+For each symbol instance, the vendor search uses the first of these that
+is set:
 
-`Reference`, `Value`, `Footprint`, `Description`, and `Datasheet` are
-not used to form the vendor search. This matters for generic KiCad
-symbols: a `Device:R` resistor with value `10k`, or a `Device:C`
-capacitor with value `100nF`, falls back to the broad search term `R`
-or `C`, not `10k` or `100nF`. Set one of the MPN properties above on
-the symbol instance for a reliable lookup (for example,
-`MPN = RC0603FR-0710KL`). Generate BOM still keeps generic parts with
-different values or footprints in separate groups, but that grouping
-does not make their vendor search term more specific.
+1. A part number property, in this order (case-insensitive): `MPN`,
+   `Manufacturer Part Number`, `Mfr#`, `Mfr #`, `Part Number`.
+2. `Value`, if it looks like a part number (`TLV75533PDBVR`, but not
+   `10k`, `100nF` or `GREEN`).
+3. The library symbol name (the part after `:` in the library ID), if it
+   looks like a part number.
+
+If none applies — a `Device:R` with value `10k` and nothing else, say —
+no vendor is asked and the row reports that no part number is set.
+
+### Matching
+
+Vendor searches also return loosely related parts. A result is only
+written to the schematic automatically if its part number is the one
+searched for, ignoring case and punctuation; stock and price then decide
+between those. Otherwise the row reports the closest results, and the
+vendor dropdown lets you choose one by hand.
 
 ## Generate BOM
 

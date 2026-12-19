@@ -174,6 +174,13 @@ pub enum PartsLookupError {
     MissingCredentials,
     #[error("{0}")]
     AllVendorsFailed(String),
+    /// Nothing on the symbol identifies a specific part, so no vendor
+    /// was asked.
+    #[error("no part number set — add an MPN property, or put the part number in Value")]
+    NoPartNumber,
+    /// The vendors answered, but only with other parts.
+    #[error("no exact match for '{query}' — closest: {closest}; pick one from the vendor list if it is right")]
+    NoExactMatch { query: String, closest: String },
 }
 
 /// The one function callers (the `part_lookup_ui` background thread)
@@ -971,21 +978,77 @@ pub fn score_candidates(candidates: &[VendorCandidate], needed_qty: u32) -> Vec<
         .collect()
 }
 
+/// Whether two part numbers name the same part, ignoring case and
+/// punctuation — vendors disagree on both (`ERJ-1GNF1001C` vs.
+/// `ERJ1GNF1001C`). Anything else, including a different suffix, is a
+/// different part.
+pub fn is_same_part(a: &str, b: &str) -> bool {
+    let normalize = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_uppercase)
+            .collect()
+    };
+    let a = normalize(a);
+    !a.is_empty() && a == normalize(b)
+}
+
+/// The best candidate that actually *is* `query`. A vendor keyword
+/// search also returns loosely related parts, and [`score_candidates`]
+/// only weighs stock and price, so it must never see those: a cheaper
+/// unrelated part would win.
+fn pick_exact_match(
+    candidates: &[VendorCandidate],
+    query: &str,
+    needed_qty: u32,
+) -> Result<VendorCandidate, PartsLookupError> {
+    let exact: Vec<VendorCandidate> = candidates
+        .iter()
+        .filter(|c| is_same_part(&c.mpn, query))
+        .cloned()
+        .collect();
+
+    score_candidates(&exact, needed_qty)
+        .into_iter()
+        .next()
+        .map(|scored| scored.candidate)
+        .or_else(|| exact.first().cloned())
+        .ok_or_else(|| {
+            let mut closest: Vec<&str> = Vec::new();
+            for c in candidates {
+                if !c.mpn.is_empty() && !closest.contains(&c.mpn.as_str()) {
+                    closest.push(&c.mpn);
+                }
+            }
+            closest.truncate(3);
+            PartsLookupError::NoExactMatch {
+                query: query.to_string(),
+                closest: if closest.is_empty() {
+                    "none".to_string()
+                } else {
+                    closest.join(", ")
+                },
+            }
+        })
+}
+
 /// The single, automatic "choose the correct vendor and part" call
 /// both `populate_bom::run_lookup_batch` and `generate_bom::run_bom_batch`
 /// use in place of the old "just take the first API result"
 /// `lookup_part_info`: reuses `cache`'s entry for `search_string` if
 /// it's fresher than `max_age` (no network call at all), otherwise
 /// calls [`lookup_part_candidates`] live and records the result in
-/// `cache` for next time — then [`score_candidates`] against
-/// `needed_qty` and commits to whichever single candidate ranks best.
+/// `cache` for next time — then commits to the best-ranked candidate
+/// whose part number matches exactly (see [`pick_exact_match`]), or
+/// fails with [`PartsLookupError::NoExactMatch`] so a human can choose.
+/// `search_string` is `None` when the symbol has no part number at all.
 ///
 /// `force_refresh` bypasses the cache read (but a fresh live result is
 /// still written back to it) — the caller's own "Force re-check"
 /// option, same meaning as `populate_bom`/`generate_bom`'s existing
 /// per-instance 24h gate.
 ///
-/// Falls back to the first raw candidate (whichever vendor happened to
+/// Falls back to the first exact match (whichever vendor happened to
 /// list it first) only if *none* of them carry enough price-break data
 /// to be scored at all — still surfaces the match (manufacturer, stock,
 /// lifecycle) rather than treating "found it, but no pricing" the same
@@ -994,12 +1057,13 @@ pub fn score_candidates(candidates: &[VendorCandidate], needed_qty: u32) -> Vec<
 pub fn lookup_best_match(
     cache: &mut PartsCache,
     creds: &PartsCredentials,
-    search_string: &str,
+    search_string: Option<&str>,
     needed_qty: u32,
     force_refresh: bool,
     now: chrono::DateTime<chrono::Utc>,
     max_age: chrono::Duration,
 ) -> Result<PartInfo, PartsLookupError> {
+    let search_string = search_string.ok_or(PartsLookupError::NoPartNumber)?;
     let cached = if force_refresh {
         None
     } else {
@@ -1015,17 +1079,7 @@ pub fn lookup_best_match(
         }
     };
 
-    let winner = score_candidates(&candidate_set.candidates, needed_qty)
-        .into_iter()
-        .next()
-        .map(|scored| scored.candidate)
-        .or_else(|| candidate_set.candidates.first().cloned());
-
-    let Some(winner) = winner else {
-        return Err(PartsLookupError::AllVendorsFailed(format!(
-            "no match found for '{search_string}'"
-        )));
-    };
+    let winner = pick_exact_match(&candidate_set.candidates, search_string, needed_qty)?;
 
     let mut info = build_part_info_from_candidates(search_string, vec![winner])
         .expect("a single non-empty candidate always produces a PartInfo");
@@ -1567,6 +1621,56 @@ mod tests {
     #[test]
     fn zero_needed_is_none() {
         assert!(cheapest_purchase(&[(1.0, 0.10)], 0).is_none());
+    }
+
+    // ── pick_exact_match ─────────────────────────────────────────────
+
+    fn candidate(mpn: &str, price: f64) -> VendorCandidate {
+        let mut c = mouser_part_to_candidate(mouser_part("a"));
+        c.mpn = mpn.to_string();
+        c.offer.price_breaks = vec![(1.0, price)];
+        c
+    }
+
+    #[test]
+    fn a_cheaper_unrelated_part_never_beats_the_exact_one() {
+        let found = [
+            candidate("TPS79533DCQG4", 0.01),
+            candidate("TLV75533PDBVR", 0.40),
+            candidate("TLV75533PDBVT", 0.02),
+        ];
+        let best = pick_exact_match(&found, "TLV75533PDBVR", 1).unwrap();
+        assert_eq!(best.mpn, "TLV75533PDBVR");
+    }
+
+    #[test]
+    fn cheapest_of_several_exact_matches_wins() {
+        let found = [candidate("LM358P", 0.50), candidate("lm358p", 0.30)];
+        let best = pick_exact_match(&found, "LM358P", 1).unwrap();
+        assert_eq!(best.mpn, "lm358p");
+    }
+
+    #[test]
+    fn no_exact_match_is_an_error_naming_the_closest_parts() {
+        let found = [candidate("61729-1010BLF", 0.10), candidate("", 0.10)];
+        let err = pick_exact_match(&found, "10132798-062100LF", 1).unwrap_err();
+        assert!(matches!(err, PartsLookupError::NoExactMatch { .. }));
+        assert!(err.to_string().contains("61729-1010BLF"));
+    }
+
+    #[test]
+    fn an_unpriced_exact_match_is_still_found() {
+        let mut unpriced = candidate("LM358P", 0.0);
+        unpriced.offer.price_breaks.clear();
+        let found = [candidate("LM358DR", 0.10), unpriced];
+        assert_eq!(pick_exact_match(&found, "LM358P", 1).unwrap().mpn, "LM358P");
+    }
+
+    #[test]
+    fn same_part_ignores_case_and_punctuation_only() {
+        assert!(is_same_part("ASEK-32.768KHZ-L-R-T", "ASEK-32.768KHz-LRT"));
+        assert!(!is_same_part("LM358", "LM358P"));
+        assert!(!is_same_part("", "-"));
     }
 
     // ── score_candidates ─────────────────────────────────────────────

@@ -29,7 +29,7 @@ pub struct PartGroup {
     /// here).
     pub references: Vec<String>,
     /// What to search Mouser/DigiKey with.
-    pub search_mpn: String,
+    pub search_mpn: Option<String>,
     /// The MPN, or `"<symbol> <value>"` (e.g. `"R 10k"`) for a
     /// no-explicit-MPN group — see [`group_placed_symbols`].
     pub display_name: String,
@@ -49,9 +49,8 @@ pub struct PartGroup {
 /// Groups `symbols` (typically `schematic::load_schematic_symbols`'s
 /// output) into unique purchasable parts.
 ///
-/// Grouping key: if a placed instance already resolves to an explicit
-/// MPN-like property (`resolved_mpn != symbol_name()` — see
-/// `parts_lookup::resolve_mpn`'s docs), group by that MPN. Otherwise
+/// Grouping key: if a placed instance resolves to a part number (see
+/// `symbol_importer::resolve_mpn`'s docs), group by that. Otherwise
 /// (the common case for generic `Device:R`/`Device:C`/`Device:L`
 /// placements with no MPN set) group by `lib_id|value|footprint`
 /// instead: many differently-valued passives share one generic symbol,
@@ -62,12 +61,10 @@ pub fn group_placed_symbols(symbols: &[PlacedSymbol]) -> Vec<PartGroup> {
     let mut groups: Vec<PartGroup> = Vec::new();
 
     for sym in symbols {
-        let has_explicit_mpn = sym.resolved_mpn != sym.symbol_name();
-        let key = if has_explicit_mpn {
-            sym.resolved_mpn.clone()
-        } else {
-            format!("{}|{}|{}", sym.lib_id, sym.value, sym.footprint)
-        };
+        let key = sym
+            .resolved_mpn
+            .clone()
+            .unwrap_or_else(|| format!("{}|{}|{}", sym.lib_id, sym.value, sym.footprint));
 
         if let Some(&idx) = index_by_key.get(&key) {
             groups[idx].references.push(sym.reference.clone());
@@ -76,8 +73,8 @@ pub fn group_placed_symbols(symbols: &[PlacedSymbol]) -> Vec<PartGroup> {
                 .instances
                 .push((sym.sch_path.clone(), sym.uuid.clone()));
         } else {
-            let display_name = if has_explicit_mpn {
-                sym.resolved_mpn.clone()
+            let display_name = if let Some(mpn) = &sym.resolved_mpn {
+                mpn.clone()
             } else if sym.value.is_empty() {
                 sym.symbol_name().to_string()
             } else {
@@ -312,7 +309,9 @@ mod tests {
             datasheet: String::new(),
             value: value.to_string(),
             footprint: footprint.to_string(),
-            resolved_mpn: resolved_mpn.to_string(),
+            // A bare symbol name here means "no part number resolved".
+            resolved_mpn: (!lib_id.ends_with(&format!(":{resolved_mpn}")))
+                .then(|| resolved_mpn.to_string()),
             dnp,
             sch_path: std::path::PathBuf::new(),
             uuid: reference.to_string(),
@@ -443,7 +442,7 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].references, vec!["U1", "U2"]);
         assert_eq!(groups[0].display_name, "STM32F103C8T6");
-        assert_eq!(groups[0].search_mpn, "STM32F103C8T6");
+        assert_eq!(groups[0].search_mpn.as_deref(), Some("STM32F103C8T6"));
         assert!(!groups[0].is_passive);
     }
 

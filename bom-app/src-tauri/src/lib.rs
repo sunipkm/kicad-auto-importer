@@ -250,7 +250,7 @@ fn list_placed_symbols(project_dir: String) -> Vec<PlacedSymbolRow> {
                 reference: row.reference.clone(),
                 value: row.value.clone(),
                 description: row.description.clone(),
-                mpn: row.resolved_mpn.clone(),
+                mpn: row.resolved_mpn.clone().unwrap_or_default(),
                 sch_path: row.sch_path.display().to_string(),
                 uuid: row.uuid.clone(),
                 dnp: row.dnp,
@@ -270,7 +270,8 @@ fn list_placed_symbols(project_dir: String) -> Vec<PlacedSymbolRow> {
 /// read (same "Force re-check" meaning as everywhere else), but a fresh
 /// result is still written back to it either way. Doesn't touch the
 /// schematic at all — safe to call freely while the user is still
-/// deciding.
+/// deciding. Exact part-number matches are listed before everything
+/// else, so a cheaper unrelated part is never the top suggestion.
 #[tauri::command]
 fn get_scored_candidates(
     mpn: String,
@@ -278,6 +279,10 @@ fn get_scored_candidates(
     force_refresh: bool,
     credentials: PartsCredentials,
 ) -> Result<Vec<ScoredCandidate>, String> {
+    if mpn.trim().is_empty() {
+        return Err(parts_lookup::PartsLookupError::NoPartNumber.to_string());
+    }
+
     let mut cache = PartsCache::load();
     let now = chrono::Utc::now();
 
@@ -297,10 +302,10 @@ fn get_scored_candidates(
     };
     let _ = cache.save();
 
-    Ok(parts_lookup::score_candidates(
-        &candidate_set.candidates,
-        needed_qty,
-    ))
+    let mut scored = parts_lookup::score_candidates(&candidate_set.candidates, needed_qty);
+    // Stable, so each half keeps its stock/price order.
+    scored.sort_by_key(|s| !parts_lookup::is_same_part(&s.candidate.mpn, &mpn));
+    Ok(scored)
 }
 
 /// Pins the user's manually-picked candidate(s) (at most one per
